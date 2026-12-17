@@ -1,0 +1,16 @@
+logs/
+__pycache__/
+*.pyc
+*.pyo
+*.bak
+*.zip
+.worktrees/
+
+# per-machine runtime (also live under %LOCALAPPDATA%\home-pc-power)
+workstation.json
+company.json
+local.json
+layout.json
+state.json
+update.json
+share-boot.ini
