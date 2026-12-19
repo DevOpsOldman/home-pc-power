@@ -8,7 +8,7 @@ Windows 托盘小工具：工作站开关机、远程桌面、反向隧道、共
 2. 把本仓库程序文件放到 `%LOCALAPPDATA%\Programs\home-pc-power\`。
 3. 双击 `start_home_pc.vbs`。没有 pywin32 时会提示安装。
 
-运行数据（主机、端口、用户、布局、日志）写在 `%LOCALAPPDATA%\home-pc-power\`，**不要**放进仓库。
+运行数据（主机、端口、用户、布局、出口线路、日志）写在 `%LOCALAPPDATA%\home-pc-power\`，**不要**放进仓库。出口线路选择在 `wan.json`，字段是 `choice`（`auto` / `telecom` / `unicom`）和 `router`（默认 `http://192.168.31.1/cgi-bin/wan-choice`）。只在能访问家里路由器 `192.168.31.1` 时，向局域网 GET/POST 该地址；POST JSON 为 `{"choice":"auto"}`、`{"choice":"telecom"}` 或 `{"choice":"unicom"}`。接口按请求来源的局域网地址改那一台电脑的出口。接口 404 或不通时仍保存本机选择，窗口提示「线路接口还没开通」。在家且接口可用时，窗口会显示当前公网 IPv4 和运营商；点选后先提示正在确认出口，等路由器状态跟上再刷新。软件不保存路由器密码。
 
 ## 更新
 

@@ -10,6 +10,7 @@
 provider 为 frpc 时，这条反向隧道由本机 frpc 维持，这里只显示通断，不再另开 SSH。
 微信多开自动保存读写 %APPDATA%\\WeChatMulti\\features.txt，托盘常驻时按间隔执行 --save-online。
 版本号在 VERSION；更新偏好在 update.json（自动 / 手动 / 关闭），从 GitHub Release 拉取程序文件，不改本机配置。
+出口线路写在 wan.json。只有这台电脑能访问家里路由器 192.168.31.1 时才切换；接口还没开通时只保存本机选择。在家且接口可用时，窗口显示当前公网 IPv4 和运营商，用来核对线路是否真的切了。
 桌面图标和开机任务都经 wscript 调 pythonw，不出现控制台。
 """
 
@@ -18,11 +19,14 @@ from __future__ import annotations
 import base64
 import ctypes
 import ctypes.wintypes
+import http.client
+import ipaddress
 import json
 import os
 import re
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -30,6 +34,7 @@ import threading
 import time
 import traceback
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from dataclasses import dataclass
@@ -97,6 +102,20 @@ LAYOUT_PATH = DATA_DIR / "layout.json"
 LAUNCHER_PATH = DATA_DIR / "start_home_pc.vbs"
 VERSION_PATH = APP_DIR / "VERSION"
 UPDATE_PATH = DATA_DIR / "update.json"
+WAN_PATH = DATA_DIR / "wan.json"
+WAN_HOME_HOST = "192.168.31.1"
+WAN_DEFAULT_ROUTER = "http://192.168.31.1/cgi-bin/wan-choice"
+WAN_PROBE_TIMEOUT = 2.0
+WAN_HTTP_TIMEOUT = 5.0
+WAN_PUBLIC_TIMEOUT = 5.0
+WAN_CONFIRM_TIMEOUT = 15.0
+WAN_CONFIRM_INTERVAL = 1.0
+WAN_CHOICES = ("auto", "telecom", "unicom")
+WAN_CHOICE_LABELS = {
+    "auto": "默认：电信优先，联通备用",
+    "telecom": "电信",
+    "unicom": "联通",
+}
 GITHUB_REPO = "DevOpsOldman/home-pc-power"
 UPDATE_ASSET = "home-pc-power.zip"
 UPDATE_FILES = (
@@ -116,6 +135,7 @@ UPDATE_MODE_LABELS = {
 SECTION_LABELS = {
     "workstation": "工作站开关机",
     "local": "这台笔记本",
+    "wan": "出口线路",
     "company": "公司电脑远程桌面",
     "wechat": "微信多开",
     "forward": "工作站远程桌面",
@@ -125,6 +145,7 @@ SECTION_LABELS = {
 DEFAULT_SECTION_ORDER = (
     "workstation",
     "local",
+    "wan",
     "company",
     "wechat",
     "forward",
@@ -1038,6 +1059,278 @@ def save_update_settings(settings: dict[str, str]) -> None:
         "last_result": settings.get("last_result") or "",
     }
     UPDATE_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def _normalize_wan_choice(value: object) -> str:
+    choice = str(value or "auto").strip().lower()
+    return choice if choice in WAN_CHOICES else "auto"
+
+
+def _is_private_ipv4(host: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if addr.version != 4:
+        return False
+    return (
+        addr in ipaddress.ip_network("10.0.0.0/8")
+        or addr in ipaddress.ip_network("172.16.0.0/12")
+        or addr in ipaddress.ip_network("192.168.0.0/16")
+    )
+
+
+def wan_router_url(raw: str | None = None) -> str | None:
+    text = (raw if raw is not None else WAN_DEFAULT_ROUTER).strip() or WAN_DEFAULT_ROUTER
+    parsed = urllib.parse.urlparse(text)
+    if parsed.scheme not in ("http", "https"):
+        return None
+    if parsed.username or parsed.password:
+        return None
+    host = parsed.hostname or ""
+    if not _is_private_ipv4(host):
+        return None
+    return urllib.parse.urlunparse(
+        (parsed.scheme, parsed.netloc.split("@")[-1], parsed.path or "/", parsed.params, parsed.query, "")
+    )
+
+
+def load_wan_settings() -> dict[str, str]:
+    try:
+        data = json.loads(WAN_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    router = wan_router_url(str(data.get("router") or WAN_DEFAULT_ROUTER)) or WAN_DEFAULT_ROUTER
+    return {
+        "choice": _normalize_wan_choice(data.get("choice")),
+        "router": router,
+    }
+
+
+def save_wan_settings(settings: dict[str, str]) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    current = load_wan_settings()
+    payload = {
+        "choice": _normalize_wan_choice(settings.get("choice", current["choice"])),
+        "router": wan_router_url(str(settings.get("router") or current["router"])) or WAN_DEFAULT_ROUTER,
+    }
+    WAN_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def at_home_lan(timeout: float = WAN_PROBE_TIMEOUT) -> bool:
+    return port_open(80, WAN_HOME_HOST, timeout)
+
+
+class _WanNoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(newurl, code, "redirect refused", headers, fp)
+
+
+def _wan_opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _WanNoRedirect())
+
+
+def _wan_parse_body(raw: bytes) -> dict:
+    text = raw.decode("utf-8", errors="replace").strip()
+    if not text:
+        return {}
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def request_wan_router(method: str, choice: str | None = None, router: str | None = None) -> dict:
+    if not at_home_lan():
+        return {"ok": False, "error": "只能在家使用", "at_home": False}
+    url = wan_router_url(router if router is not None else load_wan_settings()["router"])
+    if not url:
+        return {"ok": False, "error": "线路接口还没开通", "at_home": True}
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": "home-pc-power",
+    }
+    data = None
+    if method == "POST":
+        headers["Content-Type"] = "application/json"
+        data = json.dumps({"choice": _normalize_wan_choice(choice)}, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with _wan_opener().open(req, timeout=WAN_HTTP_TIMEOUT) as resp:
+            payload = _wan_parse_body(resp.read())
+    except urllib.error.HTTPError as exc:
+        try:
+            payload = _wan_parse_body(exc.read() or b"")
+        except Exception:
+            payload = {}
+        payload.setdefault("ok", False)
+        payload.setdefault("error", "线路接口还没开通")
+        payload["at_home"] = True
+        return payload
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return {"ok": False, "error": "线路接口还没开通", "at_home": True}
+    payload["at_home"] = True
+    if payload.get("ok") is True:
+        if "choice" in payload:
+            payload["choice"] = _normalize_wan_choice(payload.get("choice"))
+        return payload
+    payload["ok"] = False
+    payload.setdefault("error", "线路接口还没开通")
+    return payload
+
+
+def _wan_ipv4_socket(host: str, port: int, timeout: float) -> socket.socket:
+    last: OSError | None = None
+    try:
+        infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+    except OSError as exc:
+        raise OSError(f"无法解析 IPv4 地址 {host}") from exc
+    for _family, socktype, proto, _canon, addr in infos:
+        sock = socket.socket(socket.AF_INET, socktype, proto)
+        sock.settimeout(timeout)
+        try:
+            sock.connect(addr)
+            return sock
+        except OSError as exc:
+            last = exc
+            sock.close()
+    raise last or OSError(f"无法用 IPv4 连接 {host}")
+
+
+class _WanIPv4HTTPConnection(http.client.HTTPConnection):
+    def connect(self) -> None:
+        timeout = self.timeout if isinstance(self.timeout, (int, float)) else WAN_PUBLIC_TIMEOUT
+        self.sock = _wan_ipv4_socket(self.host, self.port, float(timeout))
+        if self._tunnel_host:
+            self._tunnel()
+
+
+class _WanIPv4HTTPSConnection(http.client.HTTPSConnection):
+    def connect(self) -> None:
+        timeout = self.timeout if isinstance(self.timeout, (int, float)) else WAN_PUBLIC_TIMEOUT
+        sock = _wan_ipv4_socket(self.host, self.port, float(timeout))
+        if self._tunnel_host:
+            self.sock = sock
+            self._tunnel()
+            sock = self.sock
+        context = self._context or ssl.create_default_context()
+        self.sock = context.wrap_socket(sock, server_hostname=self.host)
+
+
+class _WanIPv4HTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_WanIPv4HTTPConnection, req)
+
+
+class _WanIPv4HTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_WanIPv4HTTPSConnection, req, context=self._context)
+
+
+def _wan_public_opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _WanIPv4HTTPHandler(),
+        _WanIPv4HTTPSHandler(),
+    )
+
+
+def _wan_public_get(url: str, timeout: float = WAN_PUBLIC_TIMEOUT) -> str:
+    req = urllib.request.Request(
+        url,
+        headers={"Accept": "application/json,text/plain,*/*", "User-Agent": "home-pc-power"},
+    )
+    with _wan_public_opener().open(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", errors="replace").strip()
+
+
+def _wan_parse_ipv4(value: object) -> str | None:
+    text = str(value or "").strip()
+    try:
+        addr = ipaddress.ip_address(text)
+    except ValueError:
+        return None
+    if addr.version != 4:
+        return None
+    return str(addr)
+
+
+def _wan_isp_label(isp: str, org: str = "", asn: str = "") -> str:
+    blob = f"{isp} {org} {asn}".upper()
+    raw = (isp or org or asn).strip()
+    if any(token in blob for token in ("UNICOM", "CHINA169", "CNC", "AS4837", "联通")):
+        return f"联通（{raw}）" if raw and "联通" not in raw else (raw or "联通")
+    if any(token in blob for token in ("CHINANET", "TELECOM", "AS4134", "电信")):
+        return f"电信（{raw}）" if raw and "电信" not in raw else (raw or "电信")
+    return raw or "未知"
+
+
+def lookup_wan_egress() -> dict:
+    errors: list[str] = []
+    try:
+        data = _wan_parse_body(_wan_public_get("http://ip-api.com/json/?fields=status,query,isp,org,as").encode("utf-8"))
+        ipv4 = _wan_parse_ipv4(data.get("query"))
+        if data.get("status") == "success" and ipv4:
+            isp = str(data.get("isp") or "")
+            org = str(data.get("org") or "")
+            asn = str(data.get("as") or "")
+            return {"ok": True, "ipv4": ipv4, "isp": _wan_isp_label(isp, org, asn), "raw_isp": isp or org or asn}
+        errors.append("ip-api 没有返回 IPv4")
+    except Exception as exc:
+        errors.append(f"ip-api {exc}")
+    try:
+        data = _wan_parse_body(_wan_public_get("https://ipinfo.io/json").encode("utf-8"))
+        ipv4 = _wan_parse_ipv4(data.get("ip"))
+        if ipv4:
+            org = str(data.get("org") or "")
+            return {"ok": True, "ipv4": ipv4, "isp": _wan_isp_label(org, org, org), "raw_isp": org}
+        errors.append("ipinfo 没有返回 IPv4")
+    except Exception as exc:
+        errors.append(f"ipinfo {exc}")
+    try:
+        ipv4 = _wan_parse_ipv4(_wan_public_get("https://api.ipify.org"))
+        if ipv4:
+            isp = ""
+            try:
+                data = _wan_parse_body(
+                    _wan_public_get(f"http://ip-api.com/json/{ipv4}?fields=status,query,isp,org,as").encode("utf-8")
+                )
+                isp = _wan_isp_label(str(data.get("isp") or ""), str(data.get("org") or ""), str(data.get("as") or ""))
+            except Exception:
+                isp = "未知"
+            return {"ok": True, "ipv4": ipv4, "isp": isp, "raw_isp": isp}
+        errors.append("ipify 没有返回 IPv4")
+    except Exception as exc:
+        errors.append(f"ipify {exc}")
+    return {"ok": False, "error": "；".join(errors) or "公网出口暂时查不到"}
+
+
+def wait_wan_choice(expected: str, router: str | None = None, timeout: float = WAN_CONFIRM_TIMEOUT) -> dict:
+    want = _normalize_wan_choice(expected)
+    deadline = time.time() + timeout
+    last: dict = {}
+    while True:
+        last = request_wan_router("GET", None, router)
+        if last.get("ok") is True and _normalize_wan_choice(last.get("choice")) == want:
+            return last
+        if last.get("at_home") is False:
+            return last
+        if time.time() >= deadline:
+            return last
+        time.sleep(WAN_CONFIRM_INTERVAL)
+
+
+def format_wan_egress_hint(choice_label: str, egress: dict | None) -> str:
+    prefix = f"当前选择：{choice_label}"
+    if not egress:
+        return f"{prefix}。公网出口暂时查不到"
+    if egress.get("ok") is True and egress.get("ipv4"):
+        isp = str(egress.get("isp") or "未知")
+        return f"{prefix}。公网 IPv4：{egress['ipv4']}，运营商：{isp}"
+    return f"{prefix}。公网出口暂时查不到"
 
 
 def _gh_exe() -> str | None:
@@ -2432,6 +2725,7 @@ class App:
         load_workstation()
         load_company_desktop()
         load_local_links()
+        load_wan_settings()
         self.tk = tk
         self.ttk = ttk
         self.messagebox = messagebox
@@ -2664,6 +2958,50 @@ class App:
         self.wechat_run_btn.grid(row=0, column=1, sticky="ew", padx=(4, 0))
         self._wechat_last_run = 0.0
 
+        wan = tk.Frame(self.body, bg=CARD, highlightbackground=LINE, highlightthickness=1, padx=12, pady=6)
+        self.wan_card = wan
+        wan.pack(fill="x", pady=(6, 0))
+        wan_head = tk.Frame(wan, bg=CARD)
+        wan_head.pack(fill="x")
+        tk.Label(wan_head, text="出口线路", bg=CARD, fg=TEXT, font=("Microsoft YaHei UI", 12, "bold")).pack(side="left")
+        self.wan_status = tk.Label(wan_head, text="正在检查", bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 10))
+        self.wan_status.pack(side="right")
+        wan_settings = load_wan_settings()
+        self.wan_choice_var = tk.StringVar(value=wan_settings["choice"])
+        self._wan_ready = False
+        self._wan_busy = False
+        self._wan_last_log = ""
+        self._wan_radios: list[tk.Radiobutton] = []
+        for choice in WAN_CHOICES:
+            radio = tk.Radiobutton(
+                wan,
+                text=WAN_CHOICE_LABELS[choice],
+                value=choice,
+                variable=self.wan_choice_var,
+                command=self._save_wan_choice,
+                bg=CARD,
+                fg=TEXT,
+                activebackground=CARD,
+                activeforeground=TEXT,
+                selectcolor="#ffffff",
+                font=("Microsoft YaHei UI", 10),
+                anchor="w",
+                state="disabled",
+            )
+            radio.pack(fill="x", pady=(4, 0))
+            self._wan_radios.append(radio)
+        self.wan_hint = tk.Label(
+            wan,
+            text="正在检查家里局域网",
+            bg=CARD,
+            fg=MUTED,
+            font=("Microsoft YaHei UI", 9),
+            wraplength=500,
+            justify="left",
+        )
+        self.wan_hint.pack(anchor="w", pady=(4, 0))
+        self._wan_ready = True
+
         company = tk.Frame(self.body, bg=CARD, highlightbackground=LINE, highlightthickness=1, padx=12, pady=6)
         self.company_card = company
         company.pack(fill="x", pady=(6, 0))
@@ -2851,6 +3189,8 @@ class App:
         self.root.after(300, self._load_startup)
         self.root.after(2500, self._maybe_auto_update)
         self.root.after(15000, self._tick_wechat_save)
+        self.root.after(250, self._refresh_wan)
+        self.root.after(20000, self._tick_wan)
         threading.Thread(target=self._forward_keeper, daemon=True).start()
         threading.Thread(target=laptop_reverse_loop, args=(self.local_stop,), daemon=True).start()
         threading.Thread(target=llm_wiki_loop, args=(self.local_stop,), daemon=True).start()
@@ -2898,6 +3238,8 @@ class App:
             return [self.power_card, self.actions] if workstation().enabled else []
         if key == "local":
             return [self.local]
+        if key == "wan":
+            return [self.wan_card]
         if key == "company":
             return [self.company_card] if company_desktop().enabled else []
         if key == "wechat":
@@ -2941,6 +3283,7 @@ class App:
             wrap = max(280, width - 80)
         try:
             self.wechat_status.configure(wraplength=wrap)
+            self.wan_hint.configure(wraplength=wrap)
             self.detail.configure(wraplength=max(180, wrap // 2))
         except self.tk.TclError:
             pass
@@ -2954,6 +3297,7 @@ class App:
                 self.power_card,
                 self.actions,
                 self.local,
+                self.wan_card,
                 self.company_card,
                 self.wechat_card,
                 self.forward_card,
@@ -3821,6 +4165,7 @@ class App:
             self.root.focus_force()
         except self.tk.TclError:
             pass
+        self._refresh_wan()
 
     def quit_app(self) -> None:
         self.root.after(0, self._quit)
@@ -4267,6 +4612,169 @@ class App:
             return
         self.update_hint.configure(text=text)
 
+    def _wan_choice_label(self, choice: str) -> str:
+        return WAN_CHOICE_LABELS.get(_normalize_wan_choice(choice), WAN_CHOICE_LABELS["auto"])
+
+    def _set_wan_radios(self, enabled: bool) -> None:
+        state = "normal" if enabled else "disabled"
+        for radio in self._wan_radios:
+            radio.configure(state=state)
+
+    def _apply_wan_view(
+        self,
+        at_home: bool,
+        status: str,
+        hint: str,
+        choice: str | None = None,
+        enable_radios: bool | None = None,
+    ) -> None:
+        if not self.root.winfo_exists():
+            return
+        self._wan_ready = False
+        try:
+            if choice:
+                self.wan_choice_var.set(_normalize_wan_choice(choice))
+            radios_on = at_home if enable_radios is None else enable_radios
+            self._set_wan_radios(radios_on)
+            self.wan_status.configure(text=status, fg=TEXT if at_home else MUTED)
+            self.wan_hint.configure(text=hint)
+        except self.tk.TclError:
+            return
+        finally:
+            self._wan_ready = True
+
+    def _finish_wan_job(self) -> None:
+        self._wan_busy = False
+
+    def _refresh_wan(self) -> None:
+        if self._wan_busy:
+            return
+        self._wan_busy = True
+        self._set_wan_radios(False)
+        threading.Thread(target=self._wan_job, args=("GET", None), daemon=True).start()
+
+    def _tick_wan(self) -> None:
+        try:
+            if self.root.winfo_exists() and not self._wan_busy:
+                self._refresh_wan()
+        except self.tk.TclError:
+            return
+        if self.root.winfo_exists():
+            self.root.after(20000, self._tick_wan)
+
+    def _save_wan_choice(self) -> None:
+        if not self._wan_ready or self._wan_busy:
+            return
+        choice = _normalize_wan_choice(self.wan_choice_var.get())
+        try:
+            save_wan_settings({"choice": choice})
+        except OSError:
+            log(traceback.format_exc())
+            self.wan_hint.configure(text="本机选择没有保存成功")
+            return
+        self._wan_busy = True
+        self._set_wan_radios(False)
+        self.wan_status.configure(text="正在保存")
+        self.wan_hint.configure(text=f"已保存：{self._wan_choice_label(choice)}")
+        threading.Thread(target=self._wan_job, args=("POST", choice), daemon=True).start()
+
+    def _wan_job(self, method: str, choice: str | None) -> None:
+        at_home = False
+        try:
+            settings = load_wan_settings()
+            local_choice = _normalize_wan_choice(choice or settings["choice"])
+            at_home = at_home_lan()
+            if not at_home:
+                self.ui(
+                    lambda c=local_choice: self._apply_wan_view(
+                        False,
+                        "只能在家使用",
+                        f"当前选择：{self._wan_choice_label(c)}。出口线路只能在家里局域网使用。",
+                        c,
+                    )
+                )
+                return
+            result = request_wan_router(method, local_choice if method == "POST" else None, settings["router"])
+            if result.get("ok") is True:
+                remote_choice = _normalize_wan_choice(result.get("choice") or local_choice)
+                if method == "POST":
+                    self.ui(
+                        lambda c=local_choice: self._apply_wan_view(
+                            True,
+                            "正在确认出口",
+                            "正在确认出口",
+                            c,
+                            False,
+                        )
+                    )
+                    confirmed = wait_wan_choice(local_choice, settings["router"])
+                    if confirmed.get("ok") is True:
+                        remote_choice = _normalize_wan_choice(confirmed.get("choice") or local_choice)
+                    else:
+                        remote_choice = local_choice
+                if remote_choice != settings["choice"] or method == "POST":
+                    save_wan_settings({"choice": remote_choice, "router": settings["router"]})
+                try:
+                    egress = lookup_wan_egress()
+                except Exception:
+                    log(traceback.format_exc())
+                    egress = {"ok": False, "error": "公网出口暂时查不到"}
+                if egress.get("ok") is not True:
+                    note = f"wan egress lookup failed {egress.get('error') or ''}".strip()
+                    if note != self._wan_last_log:
+                        log(note)
+                        self._wan_last_log = note
+                else:
+                    self._wan_last_log = ""
+                label = self._wan_choice_label(remote_choice)
+                hint = format_wan_egress_hint(label, egress)
+                self.ui(
+                    lambda c=remote_choice, text=label, detail=hint: self._apply_wan_view(
+                        True,
+                        text,
+                        detail,
+                        c,
+                    )
+                )
+                return
+            detail = str(result.get("error") or "线路接口还没开通")
+            note = f"wan {method} failed {detail}"
+            if note != self._wan_last_log:
+                log(note)
+                self._wan_last_log = note
+            label = self._wan_choice_label(local_choice)
+            self.ui(
+                lambda c=local_choice, text=label: self._apply_wan_view(
+                    True,
+                    "线路接口还没开通",
+                    f"已保存：{text}。线路接口还没开通",
+                    c,
+                )
+            )
+        except Exception:
+            log(traceback.format_exc())
+            local_choice = _normalize_wan_choice(choice or load_wan_settings()["choice"])
+            if at_home:
+                self.ui(
+                    lambda c=local_choice: self._apply_wan_view(
+                        True,
+                        "线路接口还没开通",
+                        f"已保存：{self._wan_choice_label(c)}。线路接口还没开通",
+                        c,
+                    )
+                )
+            else:
+                self.ui(
+                    lambda c=local_choice: self._apply_wan_view(
+                        False,
+                        "只能在家使用",
+                        "出口线路只能在家里局域网使用。",
+                        c,
+                    )
+                )
+        finally:
+            self.ui(self._finish_wan_job)
+
     def _save_update_mode(self) -> None:
         if not self._update_ready:
             return
@@ -4657,6 +5165,7 @@ def main() -> None:
     load_workstation()
     load_company_desktop()
     load_local_links()
+    load_wan_settings()
     ensure_local_launcher()
     load_section_order()
     if "--check" in sys.argv:

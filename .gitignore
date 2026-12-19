@@ -13,4 +13,5 @@ local.json
 layout.json
 state.json
 update.json
+wan.json
 share-boot.ini
