@@ -8,7 +8,7 @@ Windows 托盘小工具：工作站开关机、远程桌面、反向隧道、共
 2. 把本仓库程序文件放到 `%LOCALAPPDATA%\Programs\home-pc-power\`。
 3. 双击 `start_home_pc.vbs`。没有 pywin32 时会提示安装。
 
-运行数据（主机、端口、用户、布局、日志）写在 `%LOCALAPPDATA%\home-pc-power\`，**不要**放进仓库。
+运行数据（主机、端口、用户、布局、出口线路、日志）写在 `%LOCALAPPDATA%\home-pc-power\`，**不要**放进仓库。出口线路选择在 `wan.json`，只在能访问家里路由器 `192.168.31.1` 时向局域网接口提交，接口还没开通时仍保存本机选择。
 
 ## 更新
 

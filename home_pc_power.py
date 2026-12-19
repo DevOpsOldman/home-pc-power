@@ -7,9 +7,13 @@
 点「打开远程桌面」或「重新检查」时，先 SSH 到 yellowcow，把公司远程的放行地址改成这次连接的来源地址。
 笔记本隧道和共享盘写在 local.json；共享盘的主机、共享名等会同步到挂载脚本旁的 config.json。
 配好后开机登录会自动挂上，界面会定时复查；掉线后自动重挂，避免显示正常但资源管理器没有盘符。
-provider 为 frpc 时，这条反向隧道由本机 frpc 维持，这里只显示通断，不再另开 SSH。
+provider 为 frpc 时，这条反向隧道由本机 frpc 维持。窗口分开显示各条通断。
+点「重新挂载」时，只拉起本机不正常的共享盘、主 FRP 和公司电脑 Orca FRP；已经正常的保持不动。
+笔记本 Orca FRP 和工作站 FRP 在别的电脑上，本机重新挂载不能去那两台机器上拉进程。
+各台电脑的 FRP 客户端通断分开显示，某一条掉线不会被其它仍接通的线路盖住。
 微信多开自动保存读写 %APPDATA%\\WeChatMulti\\features.txt，托盘常驻时按间隔执行 --save-online。
 版本号在 VERSION；更新偏好在 update.json（自动 / 手动 / 关闭），从 GitHub Release 拉取程序文件，不改本机配置。
+出口线路写在 wan.json。只有这台电脑能访问家里路由器 192.168.31.1 时才切换；接口还没开通时只保存本机选择。
 桌面图标和开机任务都经 wscript 调 pythonw，不出现控制台。
 """
 
@@ -18,6 +22,7 @@ from __future__ import annotations
 import base64
 import ctypes
 import ctypes.wintypes
+import ipaddress
 import json
 import os
 import re
@@ -30,6 +35,7 @@ import threading
 import time
 import traceback
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from dataclasses import dataclass
@@ -97,6 +103,17 @@ LAYOUT_PATH = DATA_DIR / "layout.json"
 LAUNCHER_PATH = DATA_DIR / "start_home_pc.vbs"
 VERSION_PATH = APP_DIR / "VERSION"
 UPDATE_PATH = DATA_DIR / "update.json"
+WAN_PATH = DATA_DIR / "wan.json"
+WAN_HOME_HOST = "192.168.31.1"
+WAN_DEFAULT_ROUTER = "http://192.168.31.1/cgi-bin/wan-choice"
+WAN_PROBE_TIMEOUT = 0.8
+WAN_HTTP_TIMEOUT = 1.0
+WAN_CHOICES = ("auto", "telecom", "unicom")
+WAN_CHOICE_LABELS = {
+    "auto": "默认：电信优先，联通备用",
+    "telecom": "电信",
+    "unicom": "联通",
+}
 GITHUB_REPO = "DevOpsOldman/home-pc-power"
 UPDATE_ASSET = "home-pc-power.zip"
 UPDATE_FILES = (
@@ -116,6 +133,7 @@ UPDATE_MODE_LABELS = {
 SECTION_LABELS = {
     "workstation": "工作站开关机",
     "local": "这台笔记本",
+    "wan": "出口线路",
     "company": "公司电脑远程桌面",
     "wechat": "微信多开",
     "forward": "工作站远程桌面",
@@ -125,6 +143,7 @@ SECTION_LABELS = {
 DEFAULT_SECTION_ORDER = (
     "workstation",
     "local",
+    "wan",
     "company",
     "wechat",
     "forward",
@@ -1040,6 +1059,127 @@ def save_update_settings(settings: dict[str, str]) -> None:
     UPDATE_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
+def _normalize_wan_choice(value: object) -> str:
+    choice = str(value or "auto").strip().lower()
+    return choice if choice in WAN_CHOICES else "auto"
+
+
+def _is_private_ipv4(host: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if addr.version != 4:
+        return False
+    return (
+        addr in ipaddress.ip_network("10.0.0.0/8")
+        or addr in ipaddress.ip_network("172.16.0.0/12")
+        or addr in ipaddress.ip_network("192.168.0.0/16")
+    )
+
+
+def wan_router_url(raw: str | None = None) -> str | None:
+    text = (raw if raw is not None else WAN_DEFAULT_ROUTER).strip() or WAN_DEFAULT_ROUTER
+    parsed = urllib.parse.urlparse(text)
+    if parsed.scheme not in ("http", "https"):
+        return None
+    if parsed.username or parsed.password:
+        return None
+    host = parsed.hostname or ""
+    if not _is_private_ipv4(host):
+        return None
+    return urllib.parse.urlunparse(
+        (parsed.scheme, parsed.netloc.split("@")[-1], parsed.path or "/", parsed.params, parsed.query, "")
+    )
+
+
+def load_wan_settings() -> dict[str, str]:
+    try:
+        data = json.loads(WAN_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    router = wan_router_url(str(data.get("router") or WAN_DEFAULT_ROUTER)) or WAN_DEFAULT_ROUTER
+    return {
+        "choice": _normalize_wan_choice(data.get("choice")),
+        "router": router,
+    }
+
+
+def save_wan_settings(settings: dict[str, str]) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    current = load_wan_settings()
+    payload = {
+        "choice": _normalize_wan_choice(settings.get("choice", current["choice"])),
+        "router": wan_router_url(str(settings.get("router") or current["router"])) or WAN_DEFAULT_ROUTER,
+    }
+    WAN_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def at_home_lan(timeout: float = WAN_PROBE_TIMEOUT) -> bool:
+    return port_open(80, WAN_HOME_HOST, timeout)
+
+
+class _WanNoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(newurl, code, "redirect refused", headers, fp)
+
+
+def _wan_opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _WanNoRedirect())
+
+
+def _wan_parse_body(raw: bytes) -> dict:
+    text = raw.decode("utf-8", errors="replace").strip()
+    if not text:
+        return {}
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def request_wan_router(method: str, choice: str | None = None, router: str | None = None) -> dict:
+    if not at_home_lan():
+        return {"ok": False, "error": "只能在家使用", "at_home": False}
+    url = wan_router_url(router if router is not None else load_wan_settings()["router"])
+    if not url:
+        return {"ok": False, "error": "线路接口还没开通", "at_home": True}
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": "home-pc-power",
+    }
+    data = None
+    if method == "POST":
+        headers["Content-Type"] = "application/json"
+        data = json.dumps({"choice": _normalize_wan_choice(choice)}, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with _wan_opener().open(req, timeout=WAN_HTTP_TIMEOUT) as resp:
+            payload = _wan_parse_body(resp.read())
+    except urllib.error.HTTPError as exc:
+        try:
+            payload = _wan_parse_body(exc.read() or b"")
+        except Exception:
+            payload = {}
+        payload.setdefault("ok", False)
+        payload.setdefault("error", "线路接口还没开通")
+        payload["at_home"] = True
+        return payload
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return {"ok": False, "error": "线路接口还没开通", "at_home": True}
+    payload["at_home"] = True
+    if payload.get("ok") is True:
+        if "choice" in payload:
+            payload["choice"] = _normalize_wan_choice(payload.get("choice"))
+        return payload
+    payload["ok"] = False
+    payload.setdefault("error", "线路接口还没开通")
+    return payload
+
+
 def _gh_exe() -> str | None:
     found = shutil.which("gh")
     return found
@@ -1700,9 +1840,25 @@ _LOCAL = {
     "y_text": "正在挂载",
     "wiki_state": "busy",
     "wiki_text": "正在检查",
+    "frp_company_state": "busy",
+    "frp_company_text": "正在检查",
+    "frp_company_orca_state": "busy",
+    "frp_company_orca_text": "正在检查",
+    "frp_laptop_orca_state": "busy",
+    "frp_laptop_orca_text": "正在检查",
+    "frp_workstation_state": "busy",
+    "frp_workstation_text": "正在检查",
 }
 _REVERSE_LOCK = threading.Lock()
 _REVERSE_PROC: subprocess.Popen[bytes] | None = None
+FRP_WATCHES = (
+    ("frp_company", "公司电脑主 FRP", 2374),
+    ("frp_company_orca", "公司电脑 Orca FRP", 26768),
+    ("frp_laptop_orca", "笔记本 Orca FRP", 26769),
+    ("frp_workstation", "工作站 FRP", 22422),
+)
+_FRP_LISTEN_LOCK = threading.Lock()
+_FRP_LISTEN_CACHE: tuple[float, frozenset[int] | None] = (0.0, None)
 
 
 def _set_local(key: str, state: str, text: str) -> None:
@@ -1754,19 +1910,28 @@ def _share_modes(shares: tuple[ShareLink, ...]) -> dict[str, str]:
             f"$m=Get-SmbMapping -LocalPath '{letter}';"
             f"$prefix='{prefix}';"
             f"$wan='{wan}';"
-            f"$matched=$false;"
-            f"if ($prefix -and $m -and $m.RemotePath -like ($prefix + '*')) {{ $matched=$true }};"
+            "$want=''; if ($prefix) { $want=$prefix.TrimEnd('\\') };"
+            "$got=''; if ($m -and $m.RemotePath) { $got=([string]$m.RemotePath).TrimEnd('\\') };"
+            "$matched=$false;"
+            "if ($want -and $got -and (($got -eq $want) -or $got.StartsWith($want + '\\'))) { $matched=$true };"
+            f"$letterUp=$false; try {{ $letterUp=[bool](Test-Path -LiteralPath '{letter}\\') }} catch {{ $letterUp=$false }};"
+            f"$fuse=$false; $disk=Get-CimInstance Win32_LogicalDisk -Filter \"DeviceID='{letter}'\"; "
+            "if ($disk -and $disk.FileSystem -and ($disk.FileSystem -match 'FUSE|rclone')) { $fuse=$true };"
+            "$substHit=$false; foreach ($line in @(subst)) { "
+            f"if ($line -like '{letter}\\:*') {{ $substHit=$true }} }}; "
             "$mode='down';"
             "if ($matched -and $m.Status -eq 'Ok') { $mode='lan' } "
             "elseif ($wan) { "
             "$hit=@(Get-CimInstance Win32_Process -Filter \"Name='rclone.exe'\" | "
-            f"Where-Object {{ $_.CommandLine -match [regex]::Escape($wan) -and $_.CommandLine -match [regex]::Escape('{letter}') }}); "
-            "if ($hit.Count -gt 0) { $mode='wan' } elseif ($matched) { $mode='stale' } elseif ($m) { $mode='other' } "
+            f"Where-Object {{ $_.CommandLine -and ($_.CommandLine -match [regex]::Escape($wan)) -and ($_.CommandLine -match [regex]::Escape('{letter}')) }}); "
+            "if ($hit.Count -eq 0 -and ($fuse -or $substHit)) { $hit=@('fallback') }; "
+            "if ($hit.Count -gt 0) { $mode='wan' } elseif ($matched) { $mode='stale' } elseif ($m -or $letterUp) { $mode='other' } "
             "} elseif ($matched) { $mode='stale' } "
             "elseif ($m -and -not $prefix -and $m.Status -eq 'Ok') { $mode='lan' } "
-            "elseif ($m -and -not $prefix) { $mode='stale' }; "
-            f"if ($mode -eq 'lan' -and -not (Test-Path -LiteralPath '{letter}\\')) {{ $mode='stale' }}; "
-            f"if ($mode -eq 'wan' -and -not (Test-Path -LiteralPath '{letter}\\')) {{ $mode='stale' }}; "
+            "elseif ($m -and -not $prefix) { $mode='stale' } "
+            "elseif ($letterUp) { $mode='other' }; "
+            "if ($mode -eq 'lan' -and -not $letterUp) { $mode='stale' }; "
+            "if ($mode -eq 'wan' -and -not $letterUp) { $mode='stale' }; "
             f"Write-Output ('{key}|' + $mode)"
         )
     result = _run_hidden(
@@ -1816,7 +1981,7 @@ def _apply_share_mode(share: ShareLink, mode: str, code: int | None) -> None:
 _SHARE_REFRESH_LOCK = threading.Lock()
 
 
-def refresh_shares(run_scripts: bool) -> None:
+def refresh_shares(run_scripts: bool, only_keys: set[str] | None = None) -> None:
     shares = local_links().shares
     if not shares:
         return
@@ -1825,13 +1990,14 @@ def refresh_shares(run_scripts: bool) -> None:
     try:
         codes: dict[str, int | None] = {}
         skipped: set[str] = set()
+        targets = tuple(share for share in shares if only_keys is None or share.key in only_keys)
         if run_scripts:
-            for share in shares:
+            for share in targets:
                 write_share_mount_config(share)
             write_share_bootstrap(
                 LocalLinks(tunnel=local_links().tunnel, shares=shares, rdps=local_links().rdps)
             )
-            for share in shares:
+            for share in targets:
                 path = Path(share.script)
                 _set_local(share.key, "busy", "正在挂载")
                 if not path.is_file():
@@ -1969,9 +2135,100 @@ def _frpc_link_up(host: str) -> bool:
     return False
 
 
+def _ssh_exe() -> str:
+    for path in (SSH, r"C:\Program Files\OpenSSH\ssh.exe", shutil.which("ssh") or ""):
+        if path and Path(path).is_file():
+            return path
+    return SSH
+
+
+def _query_frps_listening_ports() -> frozenset[int] | None:
+    try:
+        result = subprocess.run(
+            [
+                _ssh_exe(),
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "StrictHostKeyChecking=accept-new",
+                "-o",
+                "ConnectTimeout=8",
+                "yellowcow",
+                "ss -lntH",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            creationflags=CREATE_NO_WINDOW,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    found: set[int] = set()
+    text = result.stdout or ""
+    for _key, _title, port in FRP_WATCHES:
+        if re.search(rf":{port}(?:\s|$)", text):
+            found.add(port)
+    return frozenset(found)
+
+
+def _frps_listening_ports() -> frozenset[int] | None:
+    global _FRP_LISTEN_CACHE
+    now = time.monotonic()
+    with _FRP_LISTEN_LOCK:
+        stamp, cached = _FRP_LISTEN_CACHE
+        if cached is not None and now - stamp < 3:
+            return cached
+    ports = _query_frps_listening_ports()
+    with _FRP_LISTEN_LOCK:
+        _FRP_LISTEN_CACHE = (time.monotonic(), ports)
+    return ports
+
+
+def _frp_watch_fallback(port: int) -> bool:
+    host = local_links().tunnel.check_host or "47.99.59.211"
+    if port == 2374:
+        return port_open(2388, host, 1.2) or port_open(2391, host, 1.2)
+    if port_open(port, host, 1.2):
+        return True
+    if port == 26768:
+        return _http_reachable("https://orca.zupuapp.top")
+    if port == 26769:
+        return _http_reachable("https://laptop-orca.zupuapp.top")
+    return False
+
+
+def _http_reachable(url: str) -> bool:
+    try:
+        request = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(request, timeout=8) as response:
+            return 200 <= int(response.status) < 400
+    except urllib.error.HTTPError:
+        return False
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return False
+
+
+def _frp_watch_up(port: int) -> bool | None:
+    ports = _frps_listening_ports()
+    if ports is not None:
+        return port in ports
+    return _frp_watch_fallback(port)
+
+
+def _company_main_frp_up(host: str) -> bool:
+    up = _frp_watch_up(2374)
+    if up is not None:
+        return bool(up)
+    return _frpc_link_up(host)
+
+
 def _refresh_frpc_state() -> None:
     tunnel = local_links().tunnel
-    if _frpc_link_up(tunnel.check_host):
+    if _company_main_frp_up(tunnel.check_host):
         state, text = "on", f"{tunnel.kind_label} {tunnel.reverse_port} 已接通"
     elif _frpc_pids():
         state, text = "busy", f"{tunnel.kind_label} 正在连接"
@@ -1981,6 +2238,251 @@ def _refresh_frpc_state() -> None:
     if previous.get("tunnel_state") != state or previous.get("tunnel_text") != text:
         log(f"反向隧道 {text}")
     _set_local("tunnel", state, text)
+
+
+def _refresh_frp_watches() -> None:
+    previous = local_snapshot()
+    for key, title, port in FRP_WATCHES:
+        try:
+            up = _frp_watch_up(port)
+        except Exception:
+            log(traceback.format_exc())
+            up = None
+        if up is True:
+            state, text = "on", "已接通"
+        elif up is False:
+            state, text = "off", "掉线"
+        else:
+            state, text = "bad", "没读到"
+        if previous.get(f"{key}_state") != state or previous.get(f"{key}_text") != text:
+            log(f"{title} {text}")
+        _set_local(key, state, text)
+
+
+def frp_watch_loop(stop_event: threading.Event) -> None:
+    while not stop_event.is_set():
+        try:
+            _refresh_frp_watches()
+        except Exception:
+            log(traceback.format_exc())
+        if stop_event.wait(5):
+            return
+
+
+FRPC_DIR = Path(r"C:\ProgramData\frpc")
+FRPC_EXE = FRPC_DIR / "frpc.exe"
+FRPC_MAIN_CMD = FRPC_DIR / "run-frpc.cmd"
+FRPC_ORCA_START = (
+    Path(os.environ.get("APPDATA") or "")
+    / "Microsoft"
+    / "Windows"
+    / "Start Menu"
+    / "Programs"
+    / "Startup"
+    / "frpc-orca.cmd"
+)
+REMOTE_FRP_KEYS = (
+    ("frp_laptop_orca", "笔记本 Orca FRP"),
+    ("frp_workstation", "工作站 FRP"),
+)
+
+
+def _invalidate_frp_cache() -> None:
+    global _FRP_LISTEN_CACHE
+    with _FRP_LISTEN_LOCK:
+        _FRP_LISTEN_CACHE = (0.0, None)
+
+
+def _pid_command_line(pid: int) -> str:
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not handle:
+        return ""
+    try:
+        size = ctypes.c_ulong(0)
+        ctypes.windll.ntdll.NtQueryInformationProcess(handle, 60, None, 0, ctypes.byref(size))
+        if size.value <= 0:
+            return ""
+        buf = ctypes.create_string_buffer(size.value)
+        status = ctypes.windll.ntdll.NtQueryInformationProcess(
+            handle, 60, buf, size.value, ctypes.byref(size)
+        )
+        if status != 0:
+            return ""
+
+        class UNICODE_STRING(ctypes.Structure):
+            _fields_ = [
+                ("Length", ctypes.c_ushort),
+                ("MaximumLength", ctypes.c_ushort),
+                ("Buffer", ctypes.c_void_p),
+            ]
+
+        text = UNICODE_STRING.from_buffer_copy(buf.raw[: ctypes.sizeof(UNICODE_STRING)])
+        if not text.Buffer or not text.Length:
+            return ""
+        raw = ctypes.string_at(text.Buffer, text.Length)
+        return raw.decode("utf-16le", "replace")
+    except Exception:
+        return ""
+    finally:
+        ctypes.windll.kernel32.CloseHandle(handle)
+
+
+def _frpc_process_rows() -> list[tuple[int, str, str]]:
+    result = subprocess.run(
+        ["tasklist", "/FI", "IMAGENAME eq frpc.exe", "/FO", "CSV", "/NH"],
+        capture_output=True,
+        text=True,
+        encoding="oem",
+        errors="replace",
+        timeout=10,
+        creationflags=CREATE_NO_WINDOW,
+    )
+    rows: list[tuple[int, str, str]] = []
+    for line in (result.stdout or "").splitlines():
+        parts = [part.strip().strip('"') for part in line.split(",")]
+        if len(parts) >= 3 and parts[0].lower() == "frpc.exe" and parts[1].isdigit():
+            pid = int(parts[1])
+            rows.append((pid, parts[2], _pid_command_line(pid)))
+    return rows
+
+
+def _frpc_config_running(config_name: str) -> bool:
+    needle = config_name.lower()
+    for _pid, _session, command in _frpc_process_rows():
+        if needle in command.lower():
+            return True
+    return False
+
+
+def _main_frpc_process_present() -> bool:
+    rows = _frpc_process_rows()
+    for _pid, session, command in rows:
+        low = command.lower()
+        if "frpc-orca.toml" in low:
+            continue
+        if "frpc.toml" in low:
+            return True
+        if session.lower() == "services":
+            return True
+    return False
+
+
+def _start_hidden_command(args: list[str], cwd: Path | None = None) -> None:
+    subprocess.Popen(
+        args,
+        cwd=str(cwd) if cwd else None,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=CREATE_NO_WINDOW,
+        close_fds=True,
+    )
+
+
+def _start_local_main_frpc() -> None:
+    if _main_frpc_process_present():
+        log("公司电脑主 FRP 进程还在，没有强行重启")
+        return
+    started = False
+    try:
+        query = subprocess.run(
+            ["schtasks", "/Query", "/TN", "frpc-desktop"],
+            capture_output=True,
+            timeout=10,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        if query.returncode == 0:
+            run = subprocess.run(
+                ["schtasks", "/Run", "/TN", "frpc-desktop"],
+                capture_output=True,
+                timeout=15,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            started = run.returncode == 0
+            log("已按现有计划任务拉起公司电脑主 FRP" if started else "计划任务拉起公司电脑主 FRP 失败")
+    except (OSError, subprocess.TimeoutExpired):
+        started = False
+    if started:
+        return
+    if FRPC_MAIN_CMD.is_file():
+        _start_hidden_command(["cmd.exe", "/c", str(FRPC_MAIN_CMD)], FRPC_DIR)
+        log("已按现有启动脚本拉起公司电脑主 FRP")
+        return
+    if FRPC_EXE.is_file() and (FRPC_DIR / "frpc.toml").is_file():
+        _start_hidden_command([str(FRPC_EXE), "-c", str(FRPC_DIR / "frpc.toml")], FRPC_DIR)
+        log("已按现有程序拉起公司电脑主 FRP")
+        return
+    log("找不到公司电脑主 FRP 的现有启动方式")
+
+
+def _start_local_orca_frpc() -> None:
+    if _frpc_config_running("frpc-orca.toml"):
+        log("公司电脑 Orca FRP 进程还在，没有强行重启")
+        return
+    if FRPC_ORCA_START.is_file():
+        _start_hidden_command(["cmd.exe", "/c", str(FRPC_ORCA_START)], FRPC_ORCA_START.parent)
+        log("已按现有启动项拉起公司电脑 Orca FRP")
+        return
+    orca_cfg = FRPC_DIR / "frpc-orca.toml"
+    if FRPC_EXE.is_file() and orca_cfg.is_file():
+        _start_hidden_command([str(FRPC_EXE), "-c", str(orca_cfg)], FRPC_DIR)
+        log("已按现有程序拉起公司电脑 Orca FRP")
+        return
+    log("找不到公司电脑 Orca FRP 的现有启动方式")
+
+
+def recover_abnormal_mounts() -> None:
+    log("重新挂载：先检查共享盘和本机隧道")
+    shares = local_links().shares
+    try:
+        modes = _share_modes(shares) if shares else {}
+    except Exception:
+        log(traceback.format_exc())
+        modes = {}
+    bad_keys: set[str] = set()
+    for share in shares:
+        mode = modes.get(share.key, "down")
+        if mode in ("lan", "wan"):
+            log(f"{share.title} 正常，保持不动")
+        else:
+            bad_keys.add(share.key)
+            log(f"{share.title} 不正常，准备重新挂载")
+    if bad_keys:
+        refresh_shares(True, only_keys=bad_keys)
+    elif shares:
+        refresh_shares(False)
+
+    _invalidate_frp_cache()
+    _refresh_frp_watches()
+    snap = local_snapshot()
+    if snap.get("frp_company_state") == "on":
+        log("公司电脑主 FRP 正常，保持不动")
+    else:
+        log("公司电脑主 FRP 不正常，准备拉起")
+        _start_local_main_frpc()
+    if snap.get("frp_company_orca_state") == "on":
+        log("公司电脑 Orca FRP 正常，保持不动")
+    else:
+        log("公司电脑 Orca FRP 不正常，准备拉起")
+        _start_local_orca_frpc()
+    for key, title in REMOTE_FRP_KEYS:
+        if snap.get(f"{key}_state") == "on":
+            log(f"{title} 正常，保持不动")
+        else:
+            log(f"{title} 在别的电脑上，本机重新挂载不能拉起")
+
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        _invalidate_frp_cache()
+        _refresh_frp_watches()
+        snap = local_snapshot()
+        if snap.get("frp_company_state") == "on" and snap.get("frp_company_orca_state") == "on":
+            break
+        time.sleep(1)
+    if shares:
+        refresh_shares(False)
+    _refresh_frp_watches()
 
 
 def _stop_legacy_reverse() -> None:
@@ -2432,6 +2934,7 @@ class App:
         load_workstation()
         load_company_desktop()
         load_local_links()
+        load_wan_settings()
         self.tk = tk
         self.ttk = ttk
         self.messagebox = messagebox
@@ -2555,6 +3058,9 @@ class App:
         self._local_detail: dict[str, tk.Label] = {}
         self._share_rows: dict[str, tk.Frame] = {}
         self._tunnel_row = self._service_row(local, "tunnel", "笔记本隧道")
+        self._frp_rows: dict[str, tk.Frame] = {}
+        for key, title, _port in FRP_WATCHES:
+            self._frp_rows[key] = self._service_row(local, key, title)
         self._wiki_row = self._service_row(local, "wiki", "LLM Wiki")
         local_actions = tk.Frame(local, bg=CARD)
         local_actions.pack(fill="x", pady=(4, 0))
@@ -2564,6 +3070,17 @@ class App:
         self.wiki_btn = ttk.Button(local_actions, text="打开 LLM Wiki", style="Ghost.TButton", command=self.open_wiki)
         self.remount_btn.grid(row=0, column=0, sticky="ew", padx=(0, 4))
         self.wiki_btn.grid(row=0, column=1, sticky="ew", padx=(4, 0))
+        self.remount_hint = tk.Label(
+            local,
+            text="重新挂载只拉起本机掉线的共享盘、主 FRP 和公司电脑 Orca FRP。笔记本和工作站隧道在别的电脑上，这里拉不了。",
+            bg=CARD,
+            fg=MUTED,
+            font=("Microsoft YaHei UI", 8),
+            wraplength=520,
+            justify="left",
+            anchor="w",
+        )
+        self.remount_hint.pack(fill="x", pady=(4, 0))
         vault = tk.Frame(local, bg=CARD)
         vault.pack(fill="x", pady=(6, 0))
         self.vault_dot = tk.Canvas(vault, width=12, height=12, bg=CARD, highlightthickness=0)
@@ -2663,6 +3180,50 @@ class App:
         self.wechat_save_btn.grid(row=0, column=0, sticky="ew", padx=(0, 4))
         self.wechat_run_btn.grid(row=0, column=1, sticky="ew", padx=(4, 0))
         self._wechat_last_run = 0.0
+
+        wan = tk.Frame(self.body, bg=CARD, highlightbackground=LINE, highlightthickness=1, padx=12, pady=6)
+        self.wan_card = wan
+        wan.pack(fill="x", pady=(6, 0))
+        wan_head = tk.Frame(wan, bg=CARD)
+        wan_head.pack(fill="x")
+        tk.Label(wan_head, text="出口线路", bg=CARD, fg=TEXT, font=("Microsoft YaHei UI", 12, "bold")).pack(side="left")
+        self.wan_status = tk.Label(wan_head, text="正在检查", bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 10))
+        self.wan_status.pack(side="right")
+        wan_settings = load_wan_settings()
+        self.wan_choice_var = tk.StringVar(value=wan_settings["choice"])
+        self._wan_ready = False
+        self._wan_busy = False
+        self._wan_last_log = ""
+        self._wan_radios: list[tk.Radiobutton] = []
+        for choice in WAN_CHOICES:
+            radio = tk.Radiobutton(
+                wan,
+                text=WAN_CHOICE_LABELS[choice],
+                value=choice,
+                variable=self.wan_choice_var,
+                command=self._save_wan_choice,
+                bg=CARD,
+                fg=TEXT,
+                activebackground=CARD,
+                activeforeground=TEXT,
+                selectcolor="#ffffff",
+                font=("Microsoft YaHei UI", 10),
+                anchor="w",
+                state="disabled",
+            )
+            radio.pack(fill="x", pady=(4, 0))
+            self._wan_radios.append(radio)
+        self.wan_hint = tk.Label(
+            wan,
+            text="正在检查家里局域网",
+            bg=CARD,
+            fg=MUTED,
+            font=("Microsoft YaHei UI", 9),
+            wraplength=500,
+            justify="left",
+        )
+        self.wan_hint.pack(anchor="w", pady=(4, 0))
+        self._wan_ready = True
 
         company = tk.Frame(self.body, bg=CARD, highlightbackground=LINE, highlightthickness=1, padx=12, pady=6)
         self.company_card = company
@@ -2851,8 +3412,11 @@ class App:
         self.root.after(300, self._load_startup)
         self.root.after(2500, self._maybe_auto_update)
         self.root.after(15000, self._tick_wechat_save)
+        self.root.after(250, self._refresh_wan)
+        self.root.after(20000, self._tick_wan)
         threading.Thread(target=self._forward_keeper, daemon=True).start()
         threading.Thread(target=laptop_reverse_loop, args=(self.local_stop,), daemon=True).start()
+        threading.Thread(target=frp_watch_loop, args=(self.local_stop,), daemon=True).start()
         threading.Thread(target=llm_wiki_loop, args=(self.local_stop,), daemon=True).start()
         threading.Thread(target=self._mount_once, daemon=True).start()
         threading.Thread(target=share_watch_loop, args=(self.local_stop,), daemon=True).start()
@@ -2898,6 +3462,8 @@ class App:
             return [self.power_card, self.actions] if workstation().enabled else []
         if key == "local":
             return [self.local]
+        if key == "wan":
+            return [self.wan_card]
         if key == "company":
             return [self.company_card] if company_desktop().enabled else []
         if key == "wechat":
@@ -2941,6 +3507,7 @@ class App:
             wrap = max(280, width - 80)
         try:
             self.wechat_status.configure(wraplength=wrap)
+            self.wan_hint.configure(wraplength=wrap)
             self.detail.configure(wraplength=max(180, wrap // 2))
         except self.tk.TclError:
             pass
@@ -2954,6 +3521,7 @@ class App:
                 self.power_card,
                 self.actions,
                 self.local,
+                self.wan_card,
                 self.company_card,
                 self.wechat_card,
                 self.forward_card,
@@ -3495,6 +4063,8 @@ class App:
         links = local_links()
         self._ensure_share_rows(links)
         self._tunnel_row.pack_forget()
+        for row in self._frp_rows.values():
+            row.pack_forget()
         for row in self._share_rows.values():
             row.pack_forget()
         if links.shares:
@@ -3504,6 +4074,10 @@ class App:
         anchor = self._wiki_row
         for share in reversed(links.shares):
             row = self._share_rows[share.key]
+            row.pack(fill="x", pady=(2, 0), before=anchor)
+            anchor = row
+        for key, _title, _port in reversed(FRP_WATCHES):
+            row = self._frp_rows[key]
             row.pack(fill="x", pady=(2, 0), before=anchor)
             anchor = row
         if links.tunnel.enabled:
@@ -3821,6 +4395,7 @@ class App:
             self.root.focus_force()
         except self.tk.TclError:
             pass
+        self._refresh_wan()
 
     def quit_app(self) -> None:
         self.root.after(0, self._quit)
@@ -3891,7 +4466,7 @@ class App:
             return
         colors = {"on": ON, "off": OFF, "busy": BUSY, "bad": BAD}
         snap = local_snapshot()
-        keys = ["tunnel", "wiki", *self._share_rows]
+        keys = ["tunnel", *[key for key, _title, _port in FRP_WATCHES], "wiki", *self._share_rows]
         for key in keys:
             if key not in self._local_oval:
                 continue
@@ -4221,10 +4796,21 @@ class App:
             return
         self.mount_busy = True
         self.remount_btn.configure(state="disabled")
-        threading.Thread(target=self._mount_job, args=(True,), daemon=True).start()
+        threading.Thread(target=self._remount_job, daemon=True).start()
 
     def _mount_once(self) -> None:
         self._mount_job(True)
+
+    def _remount_job(self) -> None:
+        try:
+            recover_abnormal_mounts()
+        except Exception:
+            log(traceback.format_exc())
+            for share in local_links().shares:
+                _set_local(share.key, "bad", "失败")
+        finally:
+            self.mount_busy = False
+            self.ui(lambda: self.remount_btn.configure(state="normal"))
 
     def _mount_job(self, run_scripts: bool) -> None:
         try:
@@ -4266,6 +4852,134 @@ class App:
         if not self.root.winfo_exists():
             return
         self.update_hint.configure(text=text)
+
+    def _wan_choice_label(self, choice: str) -> str:
+        return WAN_CHOICE_LABELS.get(_normalize_wan_choice(choice), WAN_CHOICE_LABELS["auto"])
+
+    def _set_wan_radios(self, enabled: bool) -> None:
+        state = "normal" if enabled else "disabled"
+        for radio in self._wan_radios:
+            radio.configure(state=state)
+
+    def _apply_wan_view(self, at_home: bool, status: str, hint: str, choice: str | None = None) -> None:
+        if not self.root.winfo_exists():
+            return
+        self._wan_ready = False
+        try:
+            if choice:
+                self.wan_choice_var.set(_normalize_wan_choice(choice))
+            self._set_wan_radios(at_home)
+            self.wan_status.configure(text=status, fg=TEXT if at_home else MUTED)
+            self.wan_hint.configure(text=hint)
+        except self.tk.TclError:
+            return
+        finally:
+            self._wan_ready = True
+
+    def _finish_wan_job(self) -> None:
+        self._wan_busy = False
+
+    def _refresh_wan(self) -> None:
+        if self._wan_busy:
+            return
+        self._wan_busy = True
+        self._set_wan_radios(False)
+        threading.Thread(target=self._wan_job, args=("GET", None), daemon=True).start()
+
+    def _tick_wan(self) -> None:
+        try:
+            if self.root.winfo_exists() and not self._wan_busy:
+                self._refresh_wan()
+        except self.tk.TclError:
+            return
+        if self.root.winfo_exists():
+            self.root.after(20000, self._tick_wan)
+
+    def _save_wan_choice(self) -> None:
+        if not self._wan_ready or self._wan_busy:
+            return
+        choice = _normalize_wan_choice(self.wan_choice_var.get())
+        try:
+            save_wan_settings({"choice": choice})
+        except OSError:
+            log(traceback.format_exc())
+            self.wan_hint.configure(text="本机选择没有保存成功")
+            return
+        self._wan_busy = True
+        self._set_wan_radios(False)
+        self.wan_status.configure(text="正在保存")
+        self.wan_hint.configure(text=f"已保存：{self._wan_choice_label(choice)}")
+        threading.Thread(target=self._wan_job, args=("POST", choice), daemon=True).start()
+
+    def _wan_job(self, method: str, choice: str | None) -> None:
+        at_home = False
+        try:
+            settings = load_wan_settings()
+            local_choice = _normalize_wan_choice(choice or settings["choice"])
+            at_home = at_home_lan()
+            if not at_home:
+                self.ui(
+                    lambda c=local_choice: self._apply_wan_view(
+                        False,
+                        "只能在家使用",
+                        f"当前选择：{self._wan_choice_label(c)}。出口线路只能在家里局域网使用。",
+                        c,
+                    )
+                )
+                return
+            result = request_wan_router(method, local_choice if method == "POST" else None, settings["router"])
+            if result.get("ok") is True:
+                remote_choice = _normalize_wan_choice(result.get("choice") or local_choice)
+                if remote_choice != settings["choice"] or method == "POST":
+                    save_wan_settings({"choice": remote_choice, "router": settings["router"]})
+                label = self._wan_choice_label(remote_choice)
+                self._wan_last_log = ""
+                self.ui(
+                    lambda c=remote_choice, text=label: self._apply_wan_view(
+                        True,
+                        text,
+                        f"当前选择：{text}",
+                        c,
+                    )
+                )
+                return
+            detail = str(result.get("error") or "线路接口还没开通")
+            note = f"wan {method} failed {detail}"
+            if note != self._wan_last_log:
+                log(note)
+                self._wan_last_log = note
+            label = self._wan_choice_label(local_choice)
+            self.ui(
+                lambda c=local_choice, text=label: self._apply_wan_view(
+                    True,
+                    "线路接口还没开通",
+                    f"已保存：{text}。线路接口还没开通",
+                    c,
+                )
+            )
+        except Exception:
+            log(traceback.format_exc())
+            local_choice = _normalize_wan_choice(choice or load_wan_settings()["choice"])
+            if at_home:
+                self.ui(
+                    lambda c=local_choice: self._apply_wan_view(
+                        True,
+                        "线路接口还没开通",
+                        f"已保存：{self._wan_choice_label(c)}。线路接口还没开通",
+                        c,
+                    )
+                )
+            else:
+                self.ui(
+                    lambda c=local_choice: self._apply_wan_view(
+                        False,
+                        "只能在家使用",
+                        "出口线路只能在家里局域网使用。",
+                        c,
+                    )
+                )
+        finally:
+            self.ui(self._finish_wan_job)
 
     def _save_update_mode(self) -> None:
         if not self._update_ready:
@@ -4657,6 +5371,7 @@ def main() -> None:
     load_workstation()
     load_company_desktop()
     load_local_links()
+    load_wan_settings()
     ensure_local_launcher()
     load_section_order()
     if "--check" in sys.argv:
