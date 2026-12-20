@@ -13,7 +13,7 @@ provider 为 frpc 时，这条反向隧道由本机 frpc 维持。窗口分开�
 各台电脑的 FRP 客户端通断分开显示，某一条掉线不会被其它仍接通的线路盖住。
 微信多开自动保存读写 %APPDATA%\\WeChatMulti\\features.txt，托盘常驻时按间隔执行 --save-online。
 版本号在 VERSION；更新偏好在 update.json（自动 / 手动 / 关闭），从 GitHub Release 拉取程序文件，不改本机配置。
-出口线路写在 wan.json。只有这台电脑能访问家里路由器 192.168.31.1 时才切换；接口还没开通时只保存本机选择。
+出口线路写在 wan.json。只有同时满足才显示：当前在局域网、已经配置路由、并且有多项网线。不在局域网、没配置路由或只有一条网线时隐藏。不在局域网时不访问路由器。接口还没开通时只保存本机选择。开机后由功能管理拉起的本机程序写在 boot.json，目前可开关本机 Orca。开机启动和检查更新固定在窗口最下面。
 桌面图标和开机任务都经 wscript 调 pythonw，不出现控制台。
 """
 
@@ -104,11 +104,14 @@ LAUNCHER_PATH = DATA_DIR / "start_home_pc.vbs"
 VERSION_PATH = APP_DIR / "VERSION"
 UPDATE_PATH = DATA_DIR / "update.json"
 WAN_PATH = DATA_DIR / "wan.json"
+BOOT_APPS_PATH = DATA_DIR / "boot.json"
+ORCA_EXE_PATH = Path(os.environ["LOCALAPPDATA"]) / "Programs" / "orca" / "Orca.exe"
 WAN_HOME_HOST = "192.168.31.1"
 WAN_DEFAULT_ROUTER = "http://192.168.31.1/cgi-bin/wan-choice"
 WAN_PROBE_TIMEOUT = 0.8
 WAN_HTTP_TIMEOUT = 1.0
 WAN_CHOICES = ("auto", "telecom", "unicom")
+WAN_LINE_CHOICES = ("telecom", "unicom")
 WAN_CHOICE_LABELS = {
     "auto": "默认：电信优先，联通备用",
     "telecom": "电信",
@@ -1093,13 +1096,45 @@ def wan_router_url(raw: str | None = None) -> str | None:
     )
 
 
-def load_wan_settings() -> dict[str, str]:
+def _read_wan_file() -> dict:
     try:
         data = json.loads(WAN_PATH.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        data = {}
-    if not isinstance(data, dict):
-        data = {}
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def wan_configured() -> bool:
+    return WAN_PATH.is_file()
+
+
+def wan_lines(data: dict | None = None) -> tuple[str, ...]:
+    payload = _read_wan_file() if data is None else data
+    raw_lines = payload.get("lines")
+    if isinstance(raw_lines, list):
+        lines: list[str] = []
+        for item in raw_lines:
+            name = str(item or "").strip().lower()
+            if name in WAN_LINE_CHOICES and name not in lines:
+                lines.append(name)
+        return tuple(lines)
+    if wan_configured():
+        return WAN_LINE_CHOICES
+    return ()
+
+
+def wan_router_configured(data: dict | None = None) -> bool:
+    if not wan_configured() and data is None:
+        return False
+    payload = _read_wan_file() if data is None else data
+    raw = str(payload.get("router") or "").strip()
+    if not raw:
+        return False
+    return wan_router_url(raw) is not None
+
+
+def load_wan_settings() -> dict[str, str]:
+    data = _read_wan_file()
     router = wan_router_url(str(data.get("router") or WAN_DEFAULT_ROUTER)) or WAN_DEFAULT_ROUTER
     return {
         "choice": _normalize_wan_choice(data.get("choice")),
@@ -1110,15 +1145,128 @@ def load_wan_settings() -> dict[str, str]:
 def save_wan_settings(settings: dict[str, str]) -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     current = load_wan_settings()
+    existing = _read_wan_file()
     payload = {
         "choice": _normalize_wan_choice(settings.get("choice", current["choice"])),
         "router": wan_router_url(str(settings.get("router") or current["router"])) or WAN_DEFAULT_ROUTER,
     }
+    if isinstance(existing.get("lines"), list):
+        payload["lines"] = list(wan_lines(existing))
     WAN_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def at_home_lan(timeout: float = WAN_PROBE_TIMEOUT) -> bool:
     return port_open(80, WAN_HOME_HOST, timeout)
+
+
+def wan_should_show(timeout: float = WAN_PROBE_TIMEOUT) -> bool:
+    if not at_home_lan(timeout):
+        return False
+    if not wan_configured() or not wan_router_configured():
+        return False
+    return len(wan_lines()) >= 2
+
+
+def _read_boot_apps() -> dict:
+    try:
+        data = json.loads(BOOT_APPS_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def load_boot_apps() -> dict[str, bool]:
+    data = _read_boot_apps()
+    return {"orca": bool(data.get("orca"))}
+
+
+def save_boot_apps(settings: dict[str, bool]) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    current = load_boot_apps()
+    payload = {
+        "orca": bool(settings.get("orca", current["orca"])),
+    }
+    BOOT_APPS_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def orca_exe_path() -> Path | None:
+    if ORCA_EXE_PATH.is_file():
+        return ORCA_EXE_PATH
+    shortcut = Path(os.environ["USERPROFILE"]) / "Desktop" / "Orca.lnk"
+    if not shortcut.is_file():
+        shortcut = Path(os.environ["APPDATA"]) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Orca.lnk"
+    if not shortcut.is_file():
+        return None
+    code, out, _err = _powershell(
+        "$ProgressPreference='SilentlyContinue'; $ErrorActionPreference='SilentlyContinue'; "
+        f"$lnk = (New-Object -ComObject WScript.Shell).CreateShortcut('{_ps_literal(str(shortcut))}'); "
+        "$lnk.TargetPath"
+    )
+    target = out.splitlines()[-1].strip() if code == 0 and out else ""
+    path = Path(target) if target else None
+    return path if path is not None and path.is_file() else None
+
+
+def _orca_process_rows() -> list[tuple[int, str, str]]:
+    text = _decode_bytes(
+        _run_hidden(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-Command",
+                (
+                    "Get-CimInstance Win32_Process -Filter \"Name = 'Orca.exe'\" | "
+                    "ForEach-Object { '{0}{1}{2}{1}{3}' -f $_.ProcessId, [char]9, $_.ExecutablePath, $_.CommandLine }"
+                ),
+            ],
+            timeout=20,
+        ).stdout
+        or b""
+    )
+    found: list[tuple[int, str, str]] = []
+    for line in text.splitlines():
+        pid_text, _, rest = line.partition("\t")
+        exe, _, command = rest.partition("\t")
+        if pid_text.strip().isdigit():
+            found.append((int(pid_text.strip()), exe.strip(), command.strip()))
+    return found
+
+
+def _orca_main_process(path: str, command: str) -> bool:
+    low_path = path.replace("/", "\\").lower()
+    low_cmd = command.lower()
+    if not low_path.endswith("\\programs\\orca\\orca.exe"):
+        return False
+    if "--type=" in low_cmd or ".js" in low_cmd or "daemon-entry" in low_cmd:
+        return False
+    return True
+
+
+def orca_running() -> bool:
+    for _pid, path, command in _orca_process_rows():
+        if _orca_main_process(path, command):
+            return True
+    return False
+
+
+def ensure_boot_apps() -> dict[str, str]:
+    settings = load_boot_apps()
+    result = {"orca": "off"}
+    if not settings.get("orca"):
+        return result
+    if orca_running():
+        log("本机 Orca 已在运行，没有再拉起")
+        result["orca"] = "running"
+        return result
+    exe = orca_exe_path()
+    if exe is None:
+        log("找不到本机 Orca，没有拉起")
+        result["orca"] = "missing"
+        return result
+    subprocess.Popen([str(exe)], cwd=str(exe.parent))
+    log(f"已按本机正常方式拉起 Orca {exe}")
+    result["orca"] = "started"
+    return result
 
 
 class _WanNoRedirect(urllib.request.HTTPRedirectHandler):
@@ -1144,6 +1292,8 @@ def _wan_parse_body(raw: bytes) -> dict:
 def request_wan_router(method: str, choice: str | None = None, router: str | None = None) -> dict:
     if not at_home_lan():
         return {"ok": False, "error": "只能在家使用", "at_home": False}
+    if not wan_should_show():
+        return {"ok": False, "error": "出口线路未启用", "at_home": True}
     url = wan_router_url(router if router is not None else load_wan_settings()["router"])
     if not url:
         return {"ok": False, "error": "线路接口还没开通", "at_home": True}
@@ -2992,6 +3142,9 @@ class App:
         )
         self.subtitle.pack(fill="x", padx=14, pady=(2, 0))
 
+        self.footer = tk.Frame(shell, bg=BG)
+        self.footer.pack(side="bottom", fill="x", padx=14, pady=(0, 8))
+
         body_wrap = tk.Frame(shell, bg=BG)
         body_wrap.pack(fill="both", expand=True, padx=14, pady=6)
         self.scroll_canvas = tk.Canvas(body_wrap, bg=BG, highlightthickness=0, bd=0)
@@ -3183,6 +3336,7 @@ class App:
 
         wan = tk.Frame(self.body, bg=CARD, highlightbackground=LINE, highlightthickness=1, padx=12, pady=6)
         self.wan_card = wan
+        self._wan_visible = False
         wan.pack(fill="x", pady=(6, 0))
         wan_head = tk.Frame(wan, bg=CARD)
         wan_head.pack(fill="x")
@@ -3195,7 +3349,8 @@ class App:
         self._wan_busy = False
         self._wan_last_log = ""
         self._wan_radios: list[tk.Radiobutton] = []
-        for choice in WAN_CHOICES:
+        visible_choices = ("auto", *wan_lines()) if wan_configured() else WAN_CHOICES
+        for choice in visible_choices:
             radio = tk.Radiobutton(
                 wan,
                 text=WAN_CHOICE_LABELS[choice],
@@ -3323,7 +3478,7 @@ class App:
         self.copy_btn = ttk.Button(cmd_row, text="复制", style="Ghost.TButton", command=self.copy_tunnel)
         self.copy_btn.pack(side="right", padx=(6, 0))
 
-        boot = tk.Frame(self.body, bg=BG)
+        boot = tk.Frame(self.footer, bg=BG)
         self.boot = boot
         boot.pack(fill="x", pady=(6, 0))
         self.startup_var = tk.BooleanVar(value=False)
@@ -3345,7 +3500,31 @@ class App:
         self.startup_hint = tk.Label(boot, text="正在读取", bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 9))
         self.startup_hint.pack(side="right")
 
-        update_row = tk.Frame(self.body, bg=BG)
+        boot_orca = tk.Frame(self.footer, bg=BG)
+        self.boot_orca = boot_orca
+        boot_orca.pack(fill="x", pady=(2, 0))
+        boot_apps = load_boot_apps()
+        self.boot_orca_var = tk.BooleanVar(value=bool(boot_apps.get("orca")))
+        self._boot_orca_ready = True
+        self.boot_orca_check = tk.Checkbutton(
+            boot_orca,
+            text="开机后拉起本机 Orca",
+            variable=self.boot_orca_var,
+            command=self._toggle_boot_orca,
+            bg=BG,
+            fg=TEXT,
+            activebackground=BG,
+            activeforeground=TEXT,
+            selectcolor="#ffffff",
+            font=("Microsoft YaHei UI", 10),
+        )
+        self.boot_orca_check.pack(side="left")
+        self.boot_orca_hint = tk.Label(boot_orca, text="正在读取", bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 9))
+        self.boot_orca_hint.pack(side="right")
+        self.boot_orca_check.configure(state="disabled")
+        self._boot_orca_ready = False
+
+        update_row = tk.Frame(self.footer, bg=BG)
         self.update_row = update_row
         update_row.pack(fill="x", pady=(2, 0))
         tk.Label(update_row, text="版本更新", bg=BG, fg=TEXT, font=("Microsoft YaHei UI", 10)).pack(side="left")
@@ -3410,6 +3589,7 @@ class App:
         self.root.after(400, self._watch_window_state)
         self.root.after(400, self._paint_local)
         self.root.after(300, self._load_startup)
+        self.root.after(500, self._ensure_boot_apps)
         self.root.after(2500, self._maybe_auto_update)
         self.root.after(15000, self._tick_wechat_save)
         self.root.after(250, self._refresh_wan)
@@ -3463,7 +3643,7 @@ class App:
         if key == "local":
             return [self.local]
         if key == "wan":
-            return [self.wan_card]
+            return [self.wan_card] if self._wan_visible else []
         if key == "company":
             return [self.company_card] if company_desktop().enabled else []
         if key == "wechat":
@@ -3473,7 +3653,7 @@ class App:
         if key == "tunnel":
             return [self.tunnel_card] if workstation().enabled else []
         if key == "boot":
-            return [self.boot, self.update_row]
+            return []
         return []
 
     def _visible_section_units(self) -> list[list]:
@@ -3526,8 +3706,6 @@ class App:
                 self.wechat_card,
                 self.forward_card,
                 self.tunnel_card,
-                self.boot,
-                self.update_row,
                 self.col_left,
                 self.col_right,
             ):
@@ -4848,6 +5026,91 @@ class App:
         self.startup_check.configure(state="normal")
         self._startup_ready = True
 
+    def _boot_orca_hint_text(self, enabled: bool, note: str, running: bool, found: bool) -> str:
+        if note:
+            return note
+        if not enabled:
+            return "开机后不拉起"
+        if not found:
+            return "找不到本机 Orca"
+        if running:
+            return "已在运行"
+        return "开机后拉起"
+
+    def _show_boot_orca(self, enabled: bool, note: str, running: bool, found: bool) -> None:
+        if not self.root.winfo_exists():
+            return
+        self.boot_orca_var.set(enabled)
+        self.boot_orca_hint.configure(text=self._boot_orca_hint_text(enabled, note, running, found))
+        self.boot_orca_check.configure(state="normal")
+        self._boot_orca_ready = True
+
+    def _ensure_boot_apps(self) -> None:
+        threading.Thread(target=self._ensure_boot_apps_job, daemon=True).start()
+
+    def _ensure_boot_apps_job(self) -> None:
+        note = ""
+        running = False
+        found = False
+        try:
+            result = ensure_boot_apps()
+            enabled = bool(load_boot_apps().get("orca"))
+            found = orca_exe_path() is not None
+            running = orca_running()
+            if result.get("orca") == "missing":
+                note = "找不到本机 Orca"
+            elif result.get("orca") == "started":
+                note = "已拉起"
+        except Exception:
+            log(traceback.format_exc())
+            enabled = False
+            note = "拉起本机 Orca 失败"
+        self.ui(
+            lambda enabled=enabled, note=note, running=running, found=found: self._show_boot_orca(
+                enabled, note, running, found
+            )
+        )
+
+    def _toggle_boot_orca(self) -> None:
+        if not self._boot_orca_ready:
+            return
+        want = bool(self.boot_orca_var.get())
+        self._boot_orca_ready = False
+        self.boot_orca_check.configure(state="disabled")
+        self.boot_orca_hint.configure(text="正在保存")
+        threading.Thread(target=self._save_boot_orca, args=(want,), daemon=True).start()
+
+    def _save_boot_orca(self, want: bool) -> None:
+        note = ""
+        enabled = want
+        running = False
+        found = False
+        try:
+            save_boot_apps({"orca": want})
+            enabled = bool(load_boot_apps().get("orca"))
+            found = orca_exe_path() is not None
+            if enabled != want:
+                note = "没保存上"
+            elif want:
+                result = ensure_boot_apps()
+                if result.get("orca") == "missing":
+                    note = "找不到本机 Orca"
+                elif result.get("orca") == "started":
+                    note = "已拉起"
+            running = orca_running()
+        except Exception:
+            log(traceback.format_exc())
+            note = "没保存上"
+            try:
+                enabled = bool(load_boot_apps().get("orca"))
+            except Exception:
+                enabled = False
+        self.ui(
+            lambda enabled=enabled, note=note, running=running, found=found: self._show_boot_orca(
+                enabled, note, running, found
+            )
+        )
+
     def _set_update_hint(self, text: str) -> None:
         if not self.root.winfo_exists():
             return
@@ -4861,20 +5124,32 @@ class App:
         for radio in self._wan_radios:
             radio.configure(state=state)
 
-    def _apply_wan_view(self, at_home: bool, status: str, hint: str, choice: str | None = None) -> None:
+    def _apply_wan_view(
+        self,
+        at_home: bool,
+        status: str,
+        hint: str,
+        choice: str | None = None,
+        visible: bool | None = None,
+    ) -> None:
         if not self.root.winfo_exists():
             return
         self._wan_ready = False
+        show = bool(at_home) if visible is None else bool(visible)
+        visibility_changed = self._wan_visible != show
+        self._wan_visible = show
         try:
             if choice:
                 self.wan_choice_var.set(_normalize_wan_choice(choice))
-            self._set_wan_radios(at_home)
-            self.wan_status.configure(text=status, fg=TEXT if at_home else MUTED)
+            self._set_wan_radios(show and at_home)
+            self.wan_status.configure(text=status, fg=TEXT if show else MUTED)
             self.wan_hint.configure(text=hint)
         except self.tk.TclError:
             return
         finally:
             self._wan_ready = True
+        if visibility_changed:
+            self._layout_sections(True)
 
     def _finish_wan_job(self) -> None:
         self._wan_busy = False
@@ -4917,13 +5192,15 @@ class App:
             settings = load_wan_settings()
             local_choice = _normalize_wan_choice(choice or settings["choice"])
             at_home = at_home_lan()
-            if not at_home:
+            show = wan_should_show()
+            if not show:
                 self.ui(
-                    lambda c=local_choice: self._apply_wan_view(
-                        False,
+                    lambda c=local_choice, home=at_home: self._apply_wan_view(
+                        home,
                         "只能在家使用",
                         f"当前选择：{self._wan_choice_label(c)}。出口线路只能在家里局域网使用。",
                         c,
+                        False,
                     )
                 )
                 return
@@ -4940,6 +5217,7 @@ class App:
                         text,
                         f"当前选择：{text}",
                         c,
+                        True,
                     )
                 )
                 return
@@ -4955,18 +5233,25 @@ class App:
                     "线路接口还没开通",
                     f"已保存：{text}。线路接口还没开通",
                     c,
+                    True,
                 )
             )
         except Exception:
             log(traceback.format_exc())
             local_choice = _normalize_wan_choice(choice or load_wan_settings()["choice"])
-            if at_home:
+            show = False
+            try:
+                show = wan_should_show()
+            except Exception:
+                log(traceback.format_exc())
+            if show:
                 self.ui(
                     lambda c=local_choice: self._apply_wan_view(
                         True,
                         "线路接口还没开通",
                         f"已保存：{self._wan_choice_label(c)}。线路接口还没开通",
                         c,
+                        True,
                     )
                 )
             else:
@@ -4976,6 +5261,7 @@ class App:
                         "只能在家使用",
                         "出口线路只能在家里局域网使用。",
                         c,
+                        False,
                     )
                 )
         finally:
@@ -5372,6 +5658,7 @@ def main() -> None:
     load_company_desktop()
     load_local_links()
     load_wan_settings()
+    load_boot_apps()
     ensure_local_launcher()
     load_section_order()
     if "--check" in sys.argv:
